@@ -652,6 +652,10 @@ public class FlinkSourceSplitReader implements SplitReader<RecordAndPos, SourceS
         if (logScanner != null) {
             logScanner.close();
         }
+        if (lakeSource != null) {
+            // the catalog its record readers shared; the readers above are closed already
+            lakeSource.close();
+        }
         table.close();
         connection.close();
         flinkMetricRegistry.close();

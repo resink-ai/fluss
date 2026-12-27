@@ -102,6 +102,13 @@ public interface LakeSource<Split extends LakeSplit> extends Serializable {
     LakeSource<Split> copy();
 
     /**
+     * Releases what this source keeps for its record readers, such as a catalog shared by them.
+     * Called when the reader that uses this source is closed. Record readers that are still open
+     * keep working; a later {@link #createRecordReader} acquires the resources again.
+     */
+    default void close() {}
+
+    /**
      * Context interface for planners, providing the snapshot id of the table in data-lake to plan
      * splits.
      */

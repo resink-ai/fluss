@@ -57,7 +57,7 @@ class IcebergSourceTestBase {
     protected static final String DEFAULT_TABLE = "test_lakehouse_table";
     protected static final int DEFAULT_BUCKET_NUM = 1;
 
-    private static @TempDir File tempWarehouseDir;
+    protected static @TempDir File tempWarehouseDir;
     protected static IcebergLakeStorage lakeStorage;
     protected static Catalog icebergCatalog;
 
