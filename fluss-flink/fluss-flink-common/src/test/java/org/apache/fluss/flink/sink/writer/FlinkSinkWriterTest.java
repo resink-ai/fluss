@@ -51,12 +51,14 @@ import org.junit.jupiter.api.Test;
 import org.junit.jupiter.params.ParameterizedTest;
 import org.junit.jupiter.params.provider.ValueSource;
 
+import java.io.IOException;
 import java.time.Duration;
 import java.util.Collections;
 import java.util.concurrent.CompletableFuture;
 import java.util.function.BiConsumer;
 
 import static org.assertj.core.api.Assertions.assertThat;
+import static org.assertj.core.api.Assertions.assertThatCode;
 import static org.assertj.core.api.Assertions.assertThatThrownBy;
 
 /** Test for {@link org.apache.fluss.flink.sink.writer.FlinkSinkWriter}. */
@@ -249,6 +251,71 @@ public class FlinkSinkWriterTest extends FlinkTestBase {
             assertThat(closeFuture).succeedsWithin(Duration.ofSeconds(30));
         } finally {
             flussClusterExtension.close();
+        }
+    }
+
+    @Test
+    void testCloseDoesNotThrowForWritesInFlight() throws Exception {
+        // A cancel closes the sink while writes are still in flight. close() closes the connection
+        // at once, which fails those writes ("force closed before the write completed"); they were
+        // never flushed by a checkpoint and are replayed from it, so they are not an error of the
+        // sink. Rethrowing them failed the task's clean-up after the cancel, which Flink treats as
+        // a fatal error of the whole TaskManager.
+        FlussClusterExtension flussClusterExtension = FlussClusterExtension.builder().build();
+        try {
+            flussClusterExtension.start();
+            Configuration clientConfig = flussClusterExtension.getClientConfig();
+            // default infinite retries: the write stays in flight until the close
+            createSinkTable(clientConfig);
+            MockWriterInitContext mockWriterInitContext =
+                    new MockWriterInitContext(new InterceptingOperatorMetricGroup());
+            FlinkSinkWriter<RowData> writer =
+                    createSinkWriter(clientConfig, mockWriterInitContext.getMailboxExecutor());
+            writer.initialize(mockWriterInitContext.metricGroup());
+            flussClusterExtension.close();
+            writer.write(
+                    GenericRowData.of(1, StringData.fromString("a")), new MockSinkWriterContext());
+
+            assertThatCode(writer::close).doesNotThrowAnyException();
+        } finally {
+            flussClusterExtension.close();
+        }
+    }
+
+    @Test
+    void testCloseStillThrowsWriteErrorFromBeforeTheClose() throws Exception {
+        // A write that failed before the close is a real error and is still reported by close,
+        // even when other writes are abandoned by the close itself.
+        testExceptionWhenFlussUnavailable(
+                (writer, mailboxExecutor) -> {
+                    // the first write fails (no retries) before the close
+                    writer.getTableWriter().flush();
+                    assertThatThrownBy(writer::close)
+                            .isInstanceOf(IOException.class)
+                            .hasRootCauseExactlyInstanceOf(NetworkException.class);
+                });
+    }
+
+    @Test
+    void testEndOfInputWithWriteErrorFailsTheJob() throws Exception {
+        // A normal end of the job flushes with endOfInput before the close: a real write error
+        // fails it there and is not swallowed.
+        testExceptionWhenFlussUnavailable(
+                (writer, mailboxExecutor) ->
+                        assertThatThrownBy(() -> writer.flush(true))
+                                .isInstanceOf(IOException.class)
+                                .hasRootCauseExactlyInstanceOf(NetworkException.class));
+    }
+
+    private static void createSinkTable(Configuration clientConfig) throws Exception {
+        try (Connection connection = ConnectionFactory.createConnection(clientConfig);
+                Admin admin = connection.getAdmin()) {
+            admin.createDatabase(
+                            DEFAULT_SINK_TABLE_PATH.getDatabaseName(),
+                            DatabaseDescriptor.EMPTY,
+                            true)
+                    .get();
+            admin.createTable(DEFAULT_SINK_TABLE_PATH, TABLE_DESCRIPTOR, true).get();
         }
     }
 

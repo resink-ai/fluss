@@ -61,13 +61,26 @@ public class IcebergRecordReader implements RecordReader {
     protected Types.StructType struct;
 
     public IcebergRecordReader(FileScanTask fileScanTask, Table table, @Nullable int[][] project) {
+        this(fileScanTask, table, project, null);
+    }
+
+    /**
+     * @param onClose run once when the iterator is closed: the caller's resources for this read,
+     *     e.g. its reference to the catalog the table came from
+     */
+    public IcebergRecordReader(
+            FileScanTask fileScanTask,
+            Table table,
+            @Nullable int[][] project,
+            @Nullable Runnable onClose) {
         TableScan tableScan = table.newScan();
         if (project != null) {
             tableScan = applyProject(tableScan, project);
         }
         IcebergGenericReader reader = new IcebergGenericReader(tableScan, true);
         struct = tableScan.schema().asStruct();
-        this.iterator = new IcebergRecordAsFlussRecordIterator(reader.open(fileScanTask), struct);
+        this.iterator =
+                new IcebergRecordAsFlussRecordIterator(reader.open(fileScanTask), struct, onClose);
     }
 
     @Override
@@ -96,8 +109,18 @@ public class IcebergRecordReader implements RecordReader {
         private final ProjectedRow projectedRow;
         private final IcebergRecordAsFlussRow icebergRecordAsFlussRow;
 
+        private @Nullable Runnable onClose;
+
         public IcebergRecordAsFlussRecordIterator(
                 CloseableIterable<Record> icebergRecordIterator, Types.StructType struct) {
+            this(icebergRecordIterator, struct, null);
+        }
+
+        public IcebergRecordAsFlussRecordIterator(
+                CloseableIterable<Record> icebergRecordIterator,
+                Types.StructType struct,
+                @Nullable Runnable onClose) {
+            this.onClose = onClose;
             this.icebergRecordIterator = icebergRecordIterator.iterator();
 
             // A legacy table read without projection still exposes its three trailing system
@@ -117,6 +140,12 @@ public class IcebergRecordReader implements RecordReader {
                 icebergRecordIterator.close();
             } catch (Exception e) {
                 throw new RuntimeException("Fail to close iterator.", e);
+            } finally {
+                Runnable closed = onClose;
+                onClose = null;
+                if (closed != null) {
+                    closed.run();
+                }
             }
         }
 

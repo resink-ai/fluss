@@ -172,6 +172,12 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
 
     @Override
     public void close() throws Exception {
+        // A write that failed before the close is still reported below. The writes that the
+        // immediate close of the connection fails ("force closed before the write completed") are
+        // not errors: they were not flushed by a checkpoint, so they are replayed from the last
+        // checkpoint. Rethrowing them from close() failed the task's clean-up after a cancel,
+        // which Flink treats as a fatal error of the whole TaskManager.
+        Throwable failedBeforeClose = asyncWriterException;
         try {
             if (table != null) {
                 table.close();
@@ -200,6 +206,14 @@ public abstract class FlinkSinkWriter<InputT> implements SinkWriter<InputT> {
             flinkMetricRegistry.close();
         }
         flinkMetricRegistry = null;
+
+        Throwable failedByClose = asyncWriterException;
+        if (failedByClose != null && failedByClose != failedBeforeClose) {
+            LOG.info(
+                    "Writes still pending when the sink was closed were abandoned: {}",
+                    failedByClose.toString());
+        }
+        asyncWriterException = failedBeforeClose;
 
         // Rethrow exception for the case in which close is called before writer() and flush().
         checkAsyncException();

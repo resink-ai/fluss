@@ -34,9 +34,12 @@ import org.apache.iceberg.Table;
 import org.apache.iceberg.catalog.Catalog;
 import org.apache.iceberg.expressions.Expression;
 import org.apache.iceberg.expressions.Expressions;
+import org.slf4j.Logger;
+import org.slf4j.LoggerFactory;
 
 import javax.annotation.Nullable;
 
+import java.io.Closeable;
 import java.io.IOException;
 import java.util.ArrayList;
 import java.util.Collections;
@@ -48,10 +51,22 @@ import static org.apache.fluss.lake.iceberg.utils.IcebergConversions.toIceberg;
 /** Iceberg lake source. */
 public class IcebergLakeSource implements LakeSource<IcebergSplit> {
     private static final long serialVersionUID = 1L;
+    private static final Logger LOG = LoggerFactory.getLogger(IcebergLakeSource.class);
     private final Configuration icebergConfig;
     private final TablePath tablePath;
     private @Nullable int[][] project;
     private @Nullable Expression filter;
+
+    /**
+     * The catalog that the record readers of this source share. Each catalog owns a REST client, a
+     * FileIO and their thread pools, so one per split (one per data file) piles up on the heap of a
+     * long-running reader. It is counted: the source holds one reference until {@link #close()},
+     * and each record reader holds one until its iterator is closed; the catalog is closed when the
+     * last reference goes. Guarded by {@code this}: the fetcher threads of one source may create
+     * and close readers at the same time, e.g. while a new fetcher starts and an idle one shuts
+     * down. Transient: a copy or a deserialized source starts without one.
+     */
+    private transient @Nullable CountedCatalog readerCatalog;
 
     public IcebergLakeSource(Configuration icebergConfig, TablePath tablePath) {
         this.icebergConfig = icebergConfig;
@@ -112,9 +127,71 @@ public class IcebergLakeSource implements LakeSource<IcebergSplit> {
 
     @Override
     public RecordReader createRecordReader(ReaderContext<IcebergSplit> context) throws IOException {
-        Catalog catalog = IcebergCatalogUtils.createIcebergCatalog(icebergConfig);
-        Table table = catalog.loadTable(toIceberg(tablePath));
-        return new IcebergRecordReader(context.lakeSplit().fileScanTask(), table, project);
+        CountedCatalog catalog = acquireReaderCatalog();
+        try {
+            Table table = catalog.catalog.loadTable(toIceberg(tablePath));
+            return new IcebergRecordReader(
+                    context.lakeSplit().fileScanTask(),
+                    table,
+                    project,
+                    () -> releaseReaderCatalog(catalog));
+        } catch (RuntimeException | Error e) {
+            releaseReaderCatalog(catalog);
+            throw e;
+        }
+    }
+
+    /** Releases the source's reference to the shared catalog; open readers keep it until closed. */
+    @Override
+    public void close() {
+        CountedCatalog catalog;
+        synchronized (this) {
+            catalog = readerCatalog;
+            readerCatalog = null;
+        }
+        if (catalog != null) {
+            releaseReaderCatalog(catalog);
+        }
+    }
+
+    private synchronized CountedCatalog acquireReaderCatalog() {
+        if (readerCatalog == null) {
+            // the first reference is the source's own, released by close()
+            readerCatalog =
+                    new CountedCatalog(IcebergCatalogUtils.createIcebergCatalog(icebergConfig));
+            readerCatalog.references = 1;
+        }
+        readerCatalog.references++;
+        return readerCatalog;
+    }
+
+    private void releaseReaderCatalog(CountedCatalog catalog) {
+        boolean last;
+        synchronized (this) {
+            last = --catalog.references == 0;
+        }
+        if (last) {
+            closeCatalog(catalog.catalog);
+        }
+    }
+
+    private static void closeCatalog(Catalog catalog) {
+        if (catalog instanceof Closeable) {
+            try {
+                ((Closeable) catalog).close();
+            } catch (IOException | RuntimeException e) {
+                LOG.warn("Failed to close the Iceberg catalog of a lake source.", e);
+            }
+        }
+    }
+
+    private static final class CountedCatalog {
+        private final Catalog catalog;
+        private int references;
+
+        private CountedCatalog(Catalog catalog) {
+            this.catalog = catalog;
+        }
     }
 
     @Override
@@ -124,6 +201,10 @@ public class IcebergLakeSource implements LakeSource<IcebergSplit> {
 
     private Schema getSchema(TablePath tablePath) {
         Catalog catalog = IcebergCatalogUtils.createIcebergCatalog(icebergConfig);
-        return catalog.loadTable(toIceberg(tablePath)).schema();
+        try {
+            return catalog.loadTable(toIceberg(tablePath)).schema();
+        } finally {
+            closeCatalog(catalog);
+        }
     }
 }
